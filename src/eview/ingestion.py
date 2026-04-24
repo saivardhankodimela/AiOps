@@ -1,179 +1,135 @@
 import pandas as pd
 import numpy as np
-from influxdb_client import InfluxDBClient
-from eview import config
-import os, json
+import time
+import os
 
-def fetch_live_telemetry() -> pd.DataFrame:
-    """Fetches ONLY the last 5 minutes of data for fast polling."""
-    client = InfluxDBClient(url=config.INFLUX_URL, token=config.INFLUX_TOKEN, org=config.INFLUX_ORG)
-    query = f'''
-        from(bucket: "{config.INFLUX_BUCKET}")
-        |> range(start: -5m)
-        |> filter(fn: (r) => r._measurement == "disk_metrics")
-        |> pivot(rowKey:["_time", "host", "path"], columnKey: ["_field"], valueColumn: "_value")
-    '''
-    try:
-        query_api = client.query_api()
-        return query_api.query_data_frame(query)
-    except Exception as e:
-        print(f"[Error] Live fetch failed: {e}")
-        return pd.DataFrame()
-    finally:
-        client.close()
-
-def fetch_dummy_live_telemetry() -> pd.DataFrame:
-    """Generates synthetic live telemetry for testing the pipeline without InfluxDB."""
-    # Generate dummy live data for ~30 mins with controlled anomalies
-    now = pd.Timestamp.now(tz='UTC')
-    live_periods = 180  # 30 mins * 60 secs
-    live_timestamps = pd.date_range(end=now, periods=live_periods, freq='10s')
-    live_string_times = live_timestamps.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-    live_data = []
-    for p in [
-        {"host": "enrmzmue.example.com", "device": "dm-0", "fstype": "xfs", "path": "C:\\Users\\saiva\\Documents\\Python\\Eview-Agents\\test_logs\\serverA", "total": 2198922592256, "base": 87.0},
-        {"host": "bujlbaoi.example.com", "device": "dm-1", "fstype": "xfs", "path": "C:\\Users\\saiva\\Documents\\Python\\Eview-Agents\\test_logs\\serverB", "total": 8793951830016, "base": 28.0}
-    ]:
-        pct = np.full(live_periods, p['base'])
-        pct += np.random.uniform(-1.0, 1.0, live_periods)
-        
-        # Anomalies in first 3 mins (0-18 intervals)
-        pct[0:18] += np.where(np.random.rand(18) > 0.5, np.random.uniform(8.0, 15.0, 18), 0)
-        
-        # No anomalies in next 5 mins (18-48 intervals)
-        # (already handled by base + jitter)
-        
-        # Anomalies in next 1 min (48-54 intervals)
-        pct[48:54] += np.where(np.random.rand(6) > 0.3, np.random.uniform(10.0, 18.0, 6), 0)
-        
-        pct = np.clip(pct, 0.0, 100.0)
-        used_bytes = (pct / 100.0) * p['total']
-        
-        live_data.append(pd.DataFrame({
-            "_time": live_string_times,
-            "device": p['device'],
-            "fstype": p['fstype'],
-            "host": p['host'],
-            "path": p['path'],
-            "total": p['total'],
-            "used": used_bytes.astype(np.int64),
-            "used_pct": pct
-        }))
-
-    df_live1 = pd.concat(live_data, ignore_index=True)
-    df_live1.sort_values(by="_time", inplace=True)
-    df_live1.reset_index(drop=True, inplace=True)        
-    
-    return df_live1
-
-
-def fetch_live_telemetry_dynamic() -> pd.DataFrame:
-    """Reads current server state from a live JSON file with error handling."""
-    config_file = "live_telemetry.json"
-    
-    if not os.path.exists(config_file):
-        with open(config_file, "w") as f:
-            f.write("[]")
-
-    try:
-        with open(config_file, "r") as f:
-            content = f.read().strip()
-            if not content:
-                return pd.DataFrame()
-            live_list = json.loads(content)
-        
-        with open(config_file, "w") as f:
-            f.write("[]")
-
-        df = pd.DataFrame(live_list)
-        df["_time"] = pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%dT%H:%M:%SZ')
-        return df
-    except json.JSONDecodeError:
-        print("[Warning] live_telemetry.json is empty or invalid. Skipping this poll...")
-        return pd.DataFrame()
-    except Exception as e:
-        print(f"[Error] Unexpected error reading telemetry: {e}")
-        return pd.DataFrame()
-    
-
-def fetch_14_day_history_dummy() -> pd.DataFrame:
-    """Return synthetic 14‑day telemetry for all servers, used for development.
-
-    This mirrors the behaviour of :func:`generate_scale_telemetry` from
-    ``main.py`` but lives in the ingestion module so that the pipeline can
-    pull its baseline data without importing the script.
+# --- MOCK INFLUXDB FOR LOGS ---
+def fetch_recent_logs_from_influx(host: str, path: str, context_type: str = "disk", t_spike: str = "") -> str:
     """
-    import pandas as pd, numpy as np
-
-    server_profiles = [
-        {"host": "enrmzmue.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 87.0},
-        {"host": "bujlbaoi.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-        {"host": "qtbduoza.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0},
-        {"host": "mzpsrwrgh.example.com", "device": "sda1", "fstype": "vfat", "path": "/boot/efi", "total": 268152832, "base": 2.0},
-        {"host": "cvkzaahl.example.com", "device": "sda2", "fstype": "xfs", "path": "/boot", "total": 603979776, "base": 46.0},
-        {"host": "ktkzessn.example.com", "device": "sda3", "fstype": "xfs", "path": "/", "total": 6538919936, "base": 43.0},
-        {"host": "ntinfnwv.example.com", "device": "sda5", "fstype": "xfs", "path": "/var", "total": 5807013888, "base": 18.0},
-        {"host": "pkwvcfzs.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 88.0},
-        {"host": "cnzkiiur.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-        {"host": "zoamhdec.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0}
-    ]
-
-    # 14 days worth of per-second data:
-    # 14 * 24 * 3600 = 1,209,600 intervals
-    periods = 14 * 24 * 3600
-    timestamps = pd.date_range(end=pd.Timestamp.now(tz='UTC'), periods=periods, freq='1s')
-    string_times = timestamps.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-    all_dataframes = []
-    for p in server_profiles:
-        pct = np.full(periods, p['base'])
-        pct += np.random.uniform(-1.5, 1.5, periods)
-        anomaly_mask = np.random.rand(periods) > 0.9995
-        pct[anomaly_mask] = np.random.uniform(92.0, 99.0, np.sum(anomaly_mask))
-        pct = np.clip(pct, 0.0, 100.0)
-        used_bytes = (pct / 100.0) * p['total']
-
-        df_host = pd.DataFrame({
-            "_time": string_times,
-            "device": p['device'],
-            "fstype": p['fstype'],
-            "host": p['host'],
-            "path": p['path'],
-            "total": p['total'],
-            "used": used_bytes.astype(np.int64),
-            "used_pct": pct
-        })
-        all_dataframes.append(df_host)
-
-    final_df = pd.concat(all_dataframes, ignore_index=True)
-    final_df.sort_values(by="_time", inplace=True)
-    final_df.reset_index(drop=True, inplace=True)
-    return final_df
-
-def fetch_14_day_history() -> pd.DataFrame:
-    """Fetches 14 days of data to build the baseline. Runs rarely."""
-    client = InfluxDBClient(url=config.INFLUX_URL, token=config.INFLUX_TOKEN, org=config.INFLUX_ORG)
+    MOCK: Simulates querying InfluxDB for the logs.
+    Implements Spike-Centric Windowing: T_spike - 30s to T_spike + 10s.
+    Caps payload at 32KB.
+    """
+    print(f"\n[InfluxDB Mock] Fetching logs around {t_spike} for {host} ({context_type})...")
+    time.sleep(1) # simulate network latency
     
-    # We use aggregateWindow to pull hourly averages from Influx to prevent crashing Pandas with millions of raw rows
-    query = f''' from(bucket: "disk_telemetry")
-    |> range(start: -14d)
-    |> filter(fn: (r) => r._measurement == "disk_telemetry")
-    |> filter(fn: (r) => r._field == "used_pct")
-    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)
-    |> pivot(
-        rowKey:["_time", "host", "device", "fstype", "path"], 
-        columnKey: ["_field"], 
-        valueColumn: "_value"
-    )  
-    '''
-   
-    try:
-        print("Fetching 14 days of historical data from InfluxDB. This may take a moment...")
-        query_api = client.query_api()
-        return query_api.query_data_frame(query)
-    except Exception as e:
-        print(f"[Error] Historical fetch failed: {e}")
-        return pd.DataFrame()
-    finally:
-        client.close()
+    logs = ""
+    if context_type == "process":
+        logs = """
+        2026-04-21 10:00:01 [INFO] billing-service starting...
+        2026-04-21 10:00:01 [WARN] Port 8080 already in use!
+        2026-04-21 10:00:02 [ERROR] Failed to bind to 0.0.0.0:8080. Process crashed.
+        2026-04-21 10:00:02 [INFO] Kubernetes restarting pod...
+        2026-04-21 10:00:03 [ERROR] Failed to bind to 0.0.0.0:8080. Process crashed.
+        (x145 more identical lines indicating a CrashLoopBackOff)
+        """
+    elif context_type == "cpu":
+        logs = """
+        2026-04-21 11:30:00 [INFO] Accepted connection from 192.168.1.100
+        2026-04-21 11:30:01 [INFO] Processing request /api/v1/checkout
+        2026-04-21 11:30:01 [INFO] Transaction successful.
+        2026-04-21 11:30:02 [INFO] Accepted connection from 10.0.0.55
+        2026-04-21 11:30:02 [INFO] Processing request /api/v1/checkout
+        2026-04-21 11:30:02 [INFO] Transaction successful.
+        (x145 more identical lines indicating massive legitimate traffic)
+        """
+    else:
+        # Disk context
+        logs = """
+        2026-04-21 12:45:00 [ERROR] NullReferenceException in module PaymentGateway.
+        2026-04-21 12:45:00 [ERROR] Stacktrace: at line 452 in gateway.py
+        2026-04-21 12:45:00 [ERROR] NullReferenceException in module PaymentGateway.
+        2026-04-21 12:45:00 [ERROR] Stacktrace: at line 452 in gateway.py
+        (x145 more identical lines indicating an infinite error loop rapidly filling the disk)
+        """
+    
+    # Simulate Byte-Size Truncator (cap at 32000 bytes)
+    if len(logs.encode('utf-8')) > 32000:
+        logs = logs[:32000]
+        
+    return logs
+
+# --- MOCK GCS UPLOAD ---
+def upload_to_gcs(local_filepath: str, bucket_name: str = "aiops-archive-logs") -> bool:
+    """
+    MOCK: Simulates uploading a file to Google Cloud Storage with a 90-day retention policy.
+    """
+    print(f"\n[GCS Mock] Initiating upload of {local_filepath} to gs://{bucket_name}/...")
+    time.sleep(2) # Simulate upload time
+    print(f"[GCS Mock] Upload successful. 200 OK. Retention policy set to 90 days.")
+    return True
+
+# --- LOCAL SIMULATION GENERATOR ---
+class LocalTelemetrySimulator:
+    """
+    Simulates a time-series database returning live data point-by-point.
+    """
+    def __init__(self, scenario="disk_spike"):
+        self.scenario = scenario
+        self.step = 0
+        
+        # Using the provided InfluxDB profiles
+        self.profiles = [
+            {"host": "enrmzmue.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 87.0},
+            {"host": "bujlbaoi.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
+            {"host": "qtbduoza.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0},
+            {"host": "mzpsrwrgh.example.com", "device": "sda1", "fstype": "vfat", "path": "/boot/efi", "total": 268152832, "base": 2.0},
+            {"host": "cvkzaahl.example.com", "device": "sda2", "fstype": "xfs", "path": "/boot", "total": 603979776, "base": 46.0},
+            {"host": "ktkzessn.example.com", "device": "sda3", "fstype": "xfs", "path": "/", "total": 6538919936, "base": 43.0},
+            {"host": "ntinfnwv.example.com", "device": "sda5", "fstype": "xfs", "path": "/var", "total": 5807013888, "base": 18.0},
+            {"host": "pkwvcfzs.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 88.0},
+            {"host": "cnzkiiur.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
+            {"host": "zoamhdec.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0}
+        ]
+        
+        self.state = {}
+        for p in self.profiles:
+            # Initialize state with base disk usage, and random normal cpu/instances
+            self.state[p['host']] = {
+                "disk": p['base'],
+                "cpu": np.random.uniform(20.0, 45.0),
+                "instances": 1
+            }
+        
+    def get_next_telemetry(self) -> pd.DataFrame:
+        self.step += 1
+        current_time = pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%dT%H:%M:%SZ')
+        
+        data = []
+        for p in self.profiles:
+            host = p['host']
+            
+            # Introduce slight natural jitter
+            self.state[host]["disk"] += np.random.uniform(-0.1, 0.1)
+            self.state[host]["disk"] = max(0, min(100, self.state[host]["disk"]))
+            
+            self.state[host]["cpu"] += np.random.uniform(-2.0, 2.0)
+            self.state[host]["cpu"] = max(0, min(100, self.state[host]["cpu"]))
+            
+            # --- SCENARIOS ---
+            if self.scenario == "disk_spike" and host == "enrmzmue.example.com":
+                if self.step > 5:
+                    self.state[host]["disk"] += 1.5 # Rapid fill! 1.5% every interval
+                    self.state[host]["disk"] = min(100, self.state[host]["disk"])
+                    
+            elif self.scenario == "cpu_spike" and host == "bujlbaoi.example.com":
+                if self.step > 5:
+                    self.state[host]["cpu"] = 99.9 # Sudden CPU lockup
+                    
+            elif self.scenario == "duplicate_process" and host == "ktkzessn.example.com":
+                if self.step > 5:
+                    self.state[host]["instances"] = 3 # Sudden duplicates
+                    
+            data.append({
+                "_time": current_time,
+                "host": host,
+                "path": p['path'],
+                "used_pct": self.state[host]["disk"],
+                "cpu_pct": self.state[host]["cpu"],
+                "instance_count": self.state[host]["instances"]
+            })
+            
+        return pd.DataFrame(data)
+
+# Global simulator instance to allow tools to mutate the simulation state directly
+simulator = LocalTelemetrySimulator(scenario="disk_spike")

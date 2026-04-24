@@ -1,153 +1,141 @@
-from datetime import datetime
+import asyncio
 import time
-from eview.ingestion import fetch_dummy_live_telemetry, fetch_live_telemetry, fetch_14_day_history, fetch_14_day_history_dummy, fetch_live_telemetry_dynamic
-from eview.baseline_evaluator import BaselineEvaluator
-from eview.agents.graph import aiops_graph
+import os
+import json
 import pandas as pd
-import numpy as np
+from eview.ingestion import LocalTelemetrySimulator, simulator
+from eview.baseline_evaluator import AIOpsAnalyticsEngine
+from eview.agents.graph import aiops_graph
+from eview.incident_manager import IncidentTracker, IncidentState
 
-def run_pipeline():
-    print("=========================================")
-    print(" Eview Alert AIOps Agentic Flow Started  ")
-    print("=========================================")
+# Global instances
+evaluator = AIOpsAnalyticsEngine()
+incident_manager = IncidentTracker()
+
+async def async_producer():
+    """Polls telemetry every 5 seconds and pushes anomalies to IncidentManager."""
+    print("\n[Producer] Monitoring Loop Active. Polling every 5 seconds...")
+    start_time = time.time()
     
-    evaluator = BaselineEvaluator()
-    # historical_data = fetch_14_day_history()
-    print("fetching historical data...")  
-    historical_data = fetch_14_day_history_dummy()
-
-    evaluator.build_14_day_baseline(historical_data)
-    
-    print("\nStarting real-time monitoring loop...")
-    try:
-        while True:
-
-            # df_live = fetch_live_telemetry()
-
-            # df_live = fetch_dummy_live_telemetry()  
-
-            df_live = fetch_live_telemetry_dynamic()
+    while time.time() - start_time < 600:
+        df_live = pd.DataFrame()
+        
+        # Check for manual telemetry
+        if os.path.exists("live_telemetry.json") and os.path.getsize("live_telemetry.json") > 4:
+            try:
+                with open("live_telemetry.json", "r") as f:
+                    manual_data = json.load(f)
+                if manual_data:
+                    df_live = pd.DataFrame(manual_data)
+                    print("\n[INFO] Loaded manual telemetry from live_telemetry.json!")
+                    with open("live_telemetry.json", "w") as f:
+                        f.write("[]")
+            except Exception as e:
+                print(f"\n[ERROR] Failed to read live_telemetry.json: {e}")
+        
+        if df_live.empty:
+            df_live = simulator.get_next_telemetry()
+        
+        if not df_live.empty:
+            anomalies = evaluator.evaluate(df_live) 
             
-           
-            if not df_live.empty:
-                anomalies = evaluator.detect_anomalies(df_live) 
-                if anomalies.empty:
-                    print("Status: Normal. No statistical anomalies detected.")
-                else:
-                    for _, anomaly in anomalies.iterrows():
-                        print(f"[!] STATISTICAL ANOMALY on {anomaly['host']} at {anomaly['path']}")
-                        print(f"    Current: {anomaly['used_pct']:.1f}% | Normal for this hour: {anomaly['median']:.1f}% | Z-Score: {anomaly['robust_z_score']:.2f}")
-                        
-                        initial_state = {
-                            "anomaly_data": anomaly.to_dict(),
-                            "decision": None,
-                            "is_safe_to_execute": False,
-                            "execution_result": ""
-                        }
-                        
-                        final_state = aiops_graph.invoke(initial_state)
-                        
-                        decision = final_state['decision']
-                        print(f"  -> Gemini Action: {decision.recommended_action} (Confidence: {decision.confidence_score}%)")
-                        print(f"  -> Execution: {final_state['execution_result']}")
+            if anomalies.empty:
+                print(f"[{df_live.iloc[0]['_time']}] Status: Normal. No statistical anomalies detected.")
+                await incident_manager.resolve_healthy([])
             else:
-                current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                print(f"[{current_time}] Status: No live telemetry received. Monitoring idle...")
-                
-                
-            time.sleep(15) 
+                active_anomalies = anomalies.to_dict('records')
+                await incident_manager.resolve_healthy(active_anomalies)
+                for anomaly in active_anomalies:
+                    # Send to Incident Manager for sustain logic and queuing
+                    await incident_manager.process_anomaly(anomaly)
+        else:
+            print(f"Status: No live telemetry received. Monitoring idle...")
             
-    except KeyboardInterrupt:
-        print("\nPipeline stopped by user. Shutting down gracefully.")
+        await asyncio.sleep(5)
 
+async def async_consumer(worker_id: int):
+    """Pulls anomalies from IncidentManager priority queue and processes them via LangGraph."""
+    while True:
+        try:
+            priority, timestamp, anomaly = await incident_manager.queue.get()
+            
+            print(f"\n[Worker {worker_id}] Handling Anomaly (Priority {priority}) on {anomaly['host']}")
+            print(f"    Reason: {anomaly['anomaly_reason']}")
+            print(f"    Metric: {anomaly['metric']} | Value: {anomaly['value']:.2f}")
+            
+            initial_state = {
+                "anomaly_data": anomaly,
+                "context_payload": "",
+                "decision": None,
+                "is_safe_to_execute": False,
+                "execution_result": "",
+                "past_actions": []
+            }
+            
+            print(f"    -> [Worker {worker_id}] Routing to AI Agentic Decision Graph...")
+            
+            # Using memory config thread_id based on host and metric
+            config = {"configurable": {"thread_id": f"{anomaly['host']}_{anomaly['metric']}"}}
+            
+            final_state = await aiops_graph.ainvoke(initial_state, config=config)
+            
+            decision = final_state['decision']
+            print(f"  -> Agent RCA: {decision.root_cause_hypothesis}")
+            print(f"  -> Action Selected: {decision.recommended_action} (Confidence: {decision.confidence_score}%)")
+            print(f"  -> Execution Status: {final_state['execution_result']}\n")
+            
+            # If the final action was to escalate or it failed due to security, set a terminal state
+            new_state = None
+            if decision.recommended_action == "escalate_to_human" or "[ALERT]" in final_state['execution_result']:
+                new_state = IncidentState.FAILED_TIMEOUT
+                
+            # Reset incident state so it can be handled again if it flaps/persists, or leave terminal
+            await incident_manager.mark_completed(anomaly['host'], anomaly['metric'], new_state)
+            
+            incident_manager.queue.task_done()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"[Worker {worker_id}] Error processing anomaly: {e}")
 
-
-def generate_scale_telemetry():
-    print("Generating 1.2 million rows of high-frequency telemetry (Global/Non-Seasonal)...")
-    print()
+async def run_pipeline():
+    print("=========================================")
+    print(" Eview Alert AIOps Async Agentic Flow    ")
+    print("=========================================")
+    print("\nStarting local simulation mode...")
     
-    server_profiles = [
-        {"host": "enrmzmue.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 87.0},
-        {"host": "bujlbaoi.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-        {"host": "qtbduoza.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0},
-        {"host": "mzpsrwrgh.example.com", "device": "sda1", "fstype": "vfat", "path": "/boot/efi", "total": 268152832, "base": 2.0},
-        {"host": "cvkzaahl.example.com", "device": "sda2", "fstype": "xfs", "path": "/boot", "total": 603979776, "base": 46.0},
-        {"host": "ktkzessn.example.com", "device": "sda3", "fstype": "xfs", "path": "/", "total": 6538919936, "base": 43.0},
-        {"host": "ntinfnwv.example.com", "device": "sda5", "fstype": "xfs", "path": "/var", "total": 5807013888, "base": 18.0},
-        {"host": "pkwvcfzs.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 88.0},
-        {"host": "cnzkiiur.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-        {"host": "zoamhdec.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0}
-    ]
+    # Create test_logs directory and populate logs
+    if not os.path.exists("test_logs"):
+        os.makedirs("test_logs")
+    for profile in simulator.profiles:
+        host_dir = os.path.join("test_logs", profile["host"])
+        if not os.path.exists(host_dir):
+            os.makedirs(host_dir)
+        for i in range(10):
+            log_path = os.path.join(host_dir, f"app_{i}.log")
+            if not os.path.exists(log_path):
+                with open(log_path, "w") as f:
+                    f.write(f"Sample log data {i} for {profile['host']}")
 
-    # 14 days * 24 hrs * 60 mins * 6 segments of 10-sec = 120,960 intervals
-    periods = 120960 
-    timestamps = pd.date_range(end=pd.Timestamp.now(tz='UTC'), periods=periods, freq='10s')
+    # Start the Producer
+    producer_task = asyncio.create_task(async_producer())
     
-    # Format exactly as InfluxDB strings
-    string_times = timestamps.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-    all_dataframes = []
-
-    for p in server_profiles:
-        # 1. Start with the base usage for this specific server
-        pct = np.full(periods, p['base'])
-        
-        # 2. Add Jitter: Simulate constant background noise instead of daily seasonality
-        pct += np.random.uniform(-1.5, 1.5, periods)
-        
-        # 3. Inject Anomalies: 0.05% chance of a massive spike (to test the MAD logic)
-        anomaly_mask = np.random.rand(periods) > 0.9995
-        pct[anomaly_mask] = np.random.uniform(92.0, 99.0, np.sum(anomaly_mask))
-        
-        # Ensure we don't accidentally go over 100% or under 0%
-        pct = np.clip(pct, 0.0, 100.0)
-        
-        # Calculate raw bytes used
-        used_bytes = (pct / 100.0) * p['total']
-
-        # Build the DataFrame for this specific host
-        df_host = pd.DataFrame({
-            "_time": string_times,
-            "device": p['device'],
-            "fstype": p['fstype'],
-            "host": p['host'],
-            "path": p['path'],
-            "total": p['total'],
-            "used": used_bytes.astype(np.int64),
-            "used_pct": pct
-        })
-        all_dataframes.append(df_host)
-
-    # Combine all 10 servers into one massive table
-    final_df = pd.concat(all_dataframes, ignore_index=True)
+    # Start 5 Consumer Workers
+    consumers = [asyncio.create_task(async_consumer(i)) for i in range(5)]
     
-    # Sort by time to perfectly replicate a real database query
-    final_df.sort_values(by="_time", inplace=True)
-    final_df.reset_index(drop=True, inplace=True)
+    try:
+        await producer_task
+    except asyncio.CancelledError:
+        pass
     
-    print(f"Success! Generated {len(final_df)} rows of data.")
-    print()
-    return final_df
-
-
-
+    # Cancel consumers when producer finishes
+    for c in consumers:
+        c.cancel()
+    
+    await asyncio.gather(*consumers, return_exceptions=True)
 
 if __name__ == "__main__":
-    # start the production pipeline; no hardcoded demos
-    run_pipeline()
-
-
-    # df = (fetch_14_day_history_dummy())
-    # df_1 = df.host.unique()
-    # print(df_1.shape)
-    # print(df.shape)
-
-    # host_stats = df.groupby('host').agg({
-    #     'host': 'count'
-    # }).rename(columns={'host': 'record_count'})
-
-    # print(host_stats)
-
-    # df_live = fetch_dummy_live_telemetry()
-    # print(df_live.shape)
-    # print(df_live)
+    try:
+        asyncio.run(run_pipeline())
+    except KeyboardInterrupt:
+        print("\nPipeline stopped by user. Shutting down gracefully.")
