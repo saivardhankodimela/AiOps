@@ -1,135 +1,135 @@
 import pandas as pd
 import numpy as np
-import time
+import asyncio
 import os
+from eview.logger_config import setup_logger
+from eview.inventory import inventory
+
+logger = setup_logger("Ingestion")
 
 # --- MOCK INFLUXDB FOR LOGS ---
-def fetch_recent_logs_from_influx(host: str, path: str, context_type: str = "disk", t_spike: str = "") -> str:
+# --- DYNAMIC LOG GENERATOR ---
+async def fetch_recent_logs_from_influx(host: str, path: str, context_type: str = "cpu", t_spike: str = "", top_process: str = "unknown") -> str:
     """
-    MOCK: Simulates querying InfluxDB for the logs.
-    Implements Spike-Centric Windowing: T_spike - 30s to T_spike + 10s.
-    Caps payload at 32KB.
+    Expert: Generates dynamic logs that match the specific anomaly being simulated.
     """
-    print(f"\n[InfluxDB Mock] Fetching logs around {t_spike} for {host} ({context_type})...")
-    time.sleep(1) # simulate network latency
+    logger.info(f"Generating dynamic logs for {host} ({top_process} on {path})...")
+    await asyncio.sleep(0.5)
     
-    logs = ""
-    if context_type == "process":
-        logs = """
-        2026-04-21 10:00:01 [INFO] billing-service starting...
-        2026-04-21 10:00:01 [WARN] Port 8080 already in use!
-        2026-04-21 10:00:02 [ERROR] Failed to bind to 0.0.0.0:8080. Process crashed.
-        2026-04-21 10:00:02 [INFO] Kubernetes restarting pod...
-        2026-04-21 10:00:03 [ERROR] Failed to bind to 0.0.0.0:8080. Process crashed.
-        (x145 more identical lines indicating a CrashLoopBackOff)
-        """
-    elif context_type == "cpu":
-        logs = """
-        2026-04-21 11:30:00 [INFO] Accepted connection from 192.168.1.100
-        2026-04-21 11:30:01 [INFO] Processing request /api/v1/checkout
-        2026-04-21 11:30:01 [INFO] Transaction successful.
-        2026-04-21 11:30:02 [INFO] Accepted connection from 10.0.0.55
-        2026-04-21 11:30:02 [INFO] Processing request /api/v1/checkout
-        2026-04-21 11:30:02 [INFO] Transaction successful.
-        (x145 more identical lines indicating massive legitimate traffic)
-        """
+    timestamp = pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')
+    
+    if context_type == "cpu":
+        if top_process == "python":
+            reason = "RecursionError: maximum recursion depth exceeded in comparison"
+        elif top_process == "java":
+            reason = "OutOfMemoryError: Java heap space - full GC cycling"
+        elif top_process == "nginx":
+            reason = "Worker process 1234 exited on signal 11 (Segmentation fault)"
+        elif "redis" in top_process:
+            reason = "OOM command not allowed when used memory > 'maxmemory'"
+        elif "postgres" in top_process:
+            reason = "FATAL: remaining connection slots are reserved for non-replication superuser connections"
+        else:
+            reason = f"Unexpected high load detected for {top_process}"
+            
+        logs = f"[{timestamp}] [CRITICAL] {host} | {top_process} | {reason}\n" * 20
+        
+    elif context_type == "disk":
+        logs = f"[{timestamp}] [ERROR] {host} | Path {path} is filling rapidly due to unrotated .log files.\n"
+        logs += f"[{timestamp}] [INFO] Cleaning up older archives failed: Permission Denied.\n"
+        logs = logs * 15
+        
     else:
-        # Disk context
-        logs = """
-        2026-04-21 12:45:00 [ERROR] NullReferenceException in module PaymentGateway.
-        2026-04-21 12:45:00 [ERROR] Stacktrace: at line 452 in gateway.py
-        2026-04-21 12:45:00 [ERROR] NullReferenceException in module PaymentGateway.
-        2026-04-21 12:45:00 [ERROR] Stacktrace: at line 452 in gateway.py
-        (x145 more identical lines indicating an infinite error loop rapidly filling the disk)
-        """
-    
-    # Simulate Byte-Size Truncator (cap at 32000 bytes)
-    if len(logs.encode('utf-8')) > 32000:
-        logs = logs[:32000]
+        logs = f"[{timestamp}] [INFO] {host} | Standard operational logs for {context_type}.\n" * 10
         
     return logs
 
 # --- MOCK GCS UPLOAD ---
-def upload_to_gcs(local_filepath: str, bucket_name: str = "aiops-archive-logs") -> bool:
+async def upload_to_gcs(local_filepath: str, bucket_name: str = "aiops-archive-logs") -> bool:
     """
     MOCK: Simulates uploading a file to Google Cloud Storage with a 90-day retention policy.
     """
-    print(f"\n[GCS Mock] Initiating upload of {local_filepath} to gs://{bucket_name}/...")
-    time.sleep(2) # Simulate upload time
-    print(f"[GCS Mock] Upload successful. 200 OK. Retention policy set to 90 days.")
+    logger.info(f"Initiating upload of {local_filepath} to gs://{bucket_name}/...")
+    await asyncio.sleep(1) # Simulate upload time
+    logger.info(f"Upload successful for {local_filepath}. 200 OK.")
     return True
 
 # --- LOCAL SIMULATION GENERATOR ---
 class LocalTelemetrySimulator:
-    """
-    Simulates a time-series database returning live data point-by-point.
-    """
-    def __init__(self, scenario="disk_spike"):
-        self.scenario = scenario
+    def __init__(self):
         self.step = 0
-        
-        # Using the provided InfluxDB profiles
-        self.profiles = [
-            {"host": "enrmzmue.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 87.0},
-            {"host": "bujlbaoi.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-            {"host": "qtbduoza.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0},
-            {"host": "mzpsrwrgh.example.com", "device": "sda1", "fstype": "vfat", "path": "/boot/efi", "total": 268152832, "base": 2.0},
-            {"host": "cvkzaahl.example.com", "device": "sda2", "fstype": "xfs", "path": "/boot", "total": 603979776, "base": 46.0},
-            {"host": "ktkzessn.example.com", "device": "sda3", "fstype": "xfs", "path": "/", "total": 6538919936, "base": 43.0},
-            {"host": "ntinfnwv.example.com", "device": "sda5", "fstype": "xfs", "path": "/var", "total": 5807013888, "base": 18.0},
-            {"host": "pkwvcfzs.example.com", "device": "dm-0", "fstype": "xfs", "path": "/data", "total": 2198922592256, "base": 88.0},
-            {"host": "cnzkiiur.example.com", "device": "dm-1", "fstype": "xfs", "path": "/data2", "total": 8793951830016, "base": 28.0},
-            {"host": "zoamhdec.example.com", "device": "efivarfs", "fstype": "efivarfs", "path": "/sys/firmware/efi/efivars", "total": 262128, "base": 12.0}
-        ]
-        
         self.state = {}
-        for p in self.profiles:
-            # Initialize state with base disk usage, and random normal cpu/instances
-            self.state[p['host']] = {
-                "disk": p['base'],
-                "cpu": np.random.uniform(20.0, 45.0),
-                "instances": 1
-            }
+        self._refresh_profiles()
         
+    def _refresh_profiles(self):
+        current_inventory = inventory.get_all()
+        for p in current_inventory:
+            host = p['host']
+            if host not in self.state:
+                self.state[host] = {
+                    "disk": p['base'],
+                    "cpu": 20.0,
+                    "top_proc": "systemd"
+                }
+
     def get_next_telemetry(self) -> pd.DataFrame:
         self.step += 1
+        self._refresh_profiles()
         current_time = pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%dT%H:%M:%SZ')
         
+        # 1. LOAD MANUAL CONTROL (If exists)
+        overrides = {}
+        if os.path.exists("live_control.json"):
+            try:
+                with open("live_control.json", "r") as f:
+                    overrides = json.load(f) # Map of host -> {cpu, disk, proc}
+            except: pass
+
         data = []
-        for p in self.profiles:
+        for p in inventory.get_all():
             host = p['host']
             
-            # Introduce slight natural jitter
-            self.state[host]["disk"] += np.random.uniform(-0.1, 0.1)
-            self.state[host]["disk"] = max(0, min(100, self.state[host]["disk"]))
-            
-            self.state[host]["cpu"] += np.random.uniform(-2.0, 2.0)
-            self.state[host]["cpu"] = max(0, min(100, self.state[host]["cpu"]))
-            
-            # --- SCENARIOS ---
-            if self.scenario == "disk_spike" and host == "enrmzmue.example.com":
-                if self.step > 5:
-                    self.state[host]["disk"] += 1.5 # Rapid fill! 1.5% every interval
-                    self.state[host]["disk"] = min(100, self.state[host]["disk"])
-                    
-            elif self.scenario == "cpu_spike" and host == "bujlbaoi.example.com":
-                if self.step > 5:
-                    self.state[host]["cpu"] = 99.9 # Sudden CPU lockup
-                    
-            elif self.scenario == "duplicate_process" and host == "ktkzessn.example.com":
-                if self.step > 5:
-                    self.state[host]["instances"] = 3 # Sudden duplicates
-                    
+            # Use override if present, else use jitter
+            if host in overrides:
+                o = overrides[host]
+                self.state[host]["cpu"] = o.get("cpu", self.state[host]["cpu"])
+                self.state[host]["disk"] = o.get("disk", self.state[host]["disk"])
+                self.state[host]["top_proc"] = o.get("process", "python")
+            else:
+                # Natural Jitter
+                self.state[host]["cpu"] += np.random.uniform(-1, 1)
+                self.state[host]["cpu"] = max(10, min(95, self.state[host]["cpu"]))
+                self.state[host]["disk"] += np.random.uniform(-0.01, 0.01)
+                self.state[host]["top_proc"] = "nginx" if self.step % 2 == 0 else "java"
+
             data.append({
                 "_time": current_time,
                 "host": host,
                 "path": p['path'],
                 "used_pct": self.state[host]["disk"],
                 "cpu_pct": self.state[host]["cpu"],
-                "instance_count": self.state[host]["instances"]
+                "top_process": self.state[host]["top_proc"],
+                "instance_count": 1
             })
             
         return pd.DataFrame(data)
 
-# Global simulator instance to allow tools to mutate the simulation state directly
-simulator = LocalTelemetrySimulator(scenario="disk_spike")
+# Global simulator instance
+simulator = LocalTelemetrySimulator()
+
+def initialize_mock_filesystem():
+    """Expert: Ensures test_logs directory and dummy files exist for remediation testing."""
+    if not os.path.exists("test_logs"):
+        os.makedirs("test_logs")
+    for profile in inventory.get_all():
+        host_dir = os.path.join("test_logs", profile["host"])
+        if not os.path.exists(host_dir):
+            os.makedirs(host_dir)
+        for i in range(10):
+            log_path = os.path.join(host_dir, f"app_{i}.log")
+            if not os.path.exists(log_path):
+                with open(log_path, "w") as f:
+                    f.write(f"Sample log data {i} for {profile['host']}")
+
+# Initialize on import
+initialize_mock_filesystem()

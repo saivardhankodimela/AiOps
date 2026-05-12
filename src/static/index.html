@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Eview Fleet Command & Control</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-dark: #06080c;
+            --surface: #0e1117;
+            --primary: #00f2ff;
+            --warning: #ff9d00;
+            --critical: #ff3e3e;
+            --healthy: #00ff88;
+            --text-main: #e1e4e8;
+            --text-dim: #8b949e;
+            --border: rgba(255, 255, 255, 0.08);
+            --accent-blur: rgba(0, 242, 255, 0.05);
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--bg-dark);
+            color: var(--text-main);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        /* Top HUD */
+        nav {
+            padding: 12px 24px;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            z-index: 100;
+        }
+
+        .logo { font-weight: 600; color: var(--primary); font-size: 0.9rem; letter-spacing: 1px; }
+        .conn-status { font-size: 0.7rem; display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
+        .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
+        .status-dot.online { background: var(--healthy); box-shadow: 0 0 10px var(--healthy); }
+
+        /* Main Layout */
+        .app-container {
+            display: grid;
+            grid-template-columns: 280px 1fr 380px;
+            flex-grow: 1;
+            overflow: hidden;
+        }
+
+        /* Sidebar - Inventory & Control */
+        .sidebar {
+            background: var(--surface);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+            gap: 24px;
+            overflow-y: auto;
+        }
+
+        h3 { font-size: 0.75rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 12px; }
+
+        .form-group { margin-bottom: 15px; }
+        .label { display: block; font-size: 0.7rem; color: var(--text-dim); margin-bottom: 5px; }
+        .input {
+            width: 100%;
+            background: #161b22;
+            border: 1px solid var(--border);
+            color: white;
+            padding: 8px 10px;
+            border-radius: 4px;
+            font-size: 0.8rem;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 10px;
+            border: none;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: opacity 0.2s;
+        }
+        .btn-primary { background: var(--primary); color: var(--bg-dark); }
+        .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text-main); margin-top: 8px; }
+        .btn:hover { opacity: 0.8; }
+
+        /* Fleet View */
+        .main-view {
+            padding: 20px;
+            overflow-y: auto;
+            background: radial-gradient(circle at top right, var(--accent-blur), transparent);
+        }
+
+        .fleet-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+            gap: 15px;
+        }
+
+        .server-card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            position: relative;
+            transition: all 0.3s;
+        }
+        .server-card.alert-crit { border-color: var(--critical); box-shadow: 0 0 15px rgba(255, 62, 62, 0.1); }
+        .server-card.alert-warn { border-color: var(--warning); }
+
+        .card-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 15px; }
+        .host-name { font-family: 'JetBrains Mono'; font-size: 0.8rem; color: var(--primary); }
+        .proc-tag { font-size: 0.6rem; background: rgba(255,255,255,0.05); padding: 2px 6px; border-radius: 10px; color: var(--text-dim); }
+
+        .metric-row { margin-bottom: 10px; }
+        .metric-info { display: flex; justify-content: space-between; font-size: 0.65rem; margin-bottom: 4px; }
+        .progress-bg { height: 4px; background: rgba(255,255,255,0.05); border-radius: 2px; overflow: hidden; }
+        .progress-fill { height: 100%; transition: width 0.5s; }
+
+        /* Action Panel */
+        .action-panel {
+            background: var(--surface);
+            border-left: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+        }
+
+        .log-container {
+            flex-grow: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .log-item {
+            background: rgba(255,255,255,0.02);
+            border: 1px solid var(--border);
+            padding: 12px;
+            border-radius: 6px;
+            font-size: 0.75rem;
+            animation: fadeIn 0.3s ease-out;
+        }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } }
+
+        .log-meta { display: flex; justify-content: space-between; font-size: 0.6rem; color: var(--text-dim); margin-bottom: 4px; }
+        .log-action { color: var(--primary); font-weight: 600; }
+
+        /* Tabs/Nav */
+        .tabs { display: flex; gap: 10px; margin-bottom: 20px; }
+        .tab { font-size: 0.8rem; color: var(--text-dim); cursor: pointer; padding-bottom: 4px; border-bottom: 2px solid transparent; }
+        .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+        .inventory-list { font-size: 0.75rem; }
+        .inventory-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+        .del-btn { color: var(--critical); cursor: pointer; font-size: 0.7rem; }
+    </style>
+</head>
+<body>
+    <nav>
+        <div class="logo">EVIEW FLEET COMMAND</div>
+        <div id="brain-stats" style="margin-left: 20px; font-size: 0.7rem; color: var(--accent); border: 1px solid var(--accent); padding: 2px 10px; border-radius: 20px; letter-spacing: 1px; display: flex; align-items: center;">
+            BRAIN CAPACITY: <span id="learned-count" style="margin-left: 5px; font-weight: bold;">0</span> LEARNED BEHAVIORS
+        </div>
+        <div class="conn-status" style="margin-left: auto">
+            <div id="statusDot" class="status-dot"></div>
+            <span id="statusText">SYSTEM OFFLINE</span>
+        </div>
+    </nav>
+
+    <div class="app-container">
+        <!-- Sidebar: Control Panel -->
+        <aside class="sidebar">
+            <section>
+                <h3>Add New Server</h3>
+                <div class="form-group">
+                    <label class="label">Hostname</label>
+                    <input type="text" id="addHost" class="input" placeholder="server-01.prod">
+                </div>
+                <div class="form-group">
+                    <label class="label">Monitor Path</label>
+                    <input type="text" id="addPath" class="input" value="/data">
+                </div>
+                <button class="btn btn-primary" onclick="addServer()">Register Server</button>
+            </section>
+
+            <section>
+                <h3>Simulation Control</h3>
+                <div class="form-group">
+                    <label class="label">Target Server</label>
+                    <select id="simHost" class="input"></select>
+                </div>
+                <div class="form-group">
+                    <label class="label">CPU Usage (%)</label>
+                    <input type="range" id="simCpu" min="10" max="100" value="20" style="width:100%">
+                    <div id="simCpuVal" style="font-size:0.7rem; text-align:right">20%</div>
+                </div>
+                <div class="form-group">
+                    <label class="label">Top Process</label>
+                    <select id="simProc" class="input">
+                        <option value="nginx">nginx (Web Server)</option>
+                        <option value="python">python (Memory Leak)</option>
+                        <option value="java">java (OOM Error)</option>
+                        <option value="cron">cron (Daily Job)</option>
+                        <option value="redis">redis (Cache Full)</option>
+                        <option value="postgres">postgres (Max Connections)</option>
+                    </select>
+                </div>
+                <button class="btn btn-primary" onclick="injectAnomaly()">Inject Anomaly</button>
+                <button class="btn btn-outline" onclick="resetSim()">Reset to Normal</button>
+            </section>
+
+            <section>
+                <h3>Active Inventory</h3>
+                <div id="inventoryList" class="inventory-list"></div>
+            </section>
+        </aside>
+
+        <!-- Main View: Real-time Monitor -->
+        <main class="main-view">
+            <div class="tabs">
+                <div class="tab active">Live Metrics</div>
+                <div class="tab" onclick="alert('Policy Engine: WHITELIST [/data, /var/log], CONCURRENCY: Dynamic Async')">System Policy</div>
+            </div>
+            <div class="fleet-grid" id="fleetGrid">
+                <!-- Cards injected via JS -->
+            </div>
+        </main>
+
+        <!-- Right: Autonomous Logs & Timeline -->
+        <aside class="action-panel">
+            <div class="tabs" style="margin-bottom: 10px;">
+                <div class="tab active" id="tabLogs" onclick="switchTab('logs')">Live Actions</div>
+                <div class="tab" id="tabTimeline" onclick="switchTab('timeline')">Resolution History</div>
+            </div>
+            
+            <div id="logView">
+                <div id="logContainer" class="log-container">
+                    <!-- Logs injected via JS -->
+                </div>
+            </div>
+
+            <div id="timelineView" style="display: none;">
+                <div id="timelineContainer" class="log-container">
+                    <!-- History injected via JS -->
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <script>
+        const fleetGrid = document.getElementById('fleetGrid');
+        const logContainer = document.getElementById('logContainer');
+        const inventoryList = document.getElementById('inventoryList');
+        const simHost = document.getElementById('simHost');
+        const statusDot = document.getElementById('statusDot');
+        const statusText = document.getElementById('statusText');
+
+        const hostCards = new Map();
+
+        // Initialize WebSocket
+        function connect() {
+            const ws = new WebSocket(`ws://${window.location.host}/ws/fleet`);
+            ws.onopen = () => {
+                statusDot.classList.add('online');
+                statusText.innerText = 'REAL-TIME DATA STREAM ACTIVE';
+                fetchState();
+            };
+            ws.onclose = () => {
+                statusDot.classList.remove('online');
+                statusText.innerText = 'STREAM DISCONNECTED - RETRYING';
+                setTimeout(connect, 2000);
+            };
+            ws.onmessage = (e) => {
+                const data = JSON.parse(e.data);
+                document.getElementById('learned-count').innerText = data.learned_count || 0;
+                const hostsList = Object.values(data.hosts);
+                renderFleet(hostsList);
+                renderLogs(data.global_logs);
+                renderTimeline(data.incident_history);
+                updateSimDropdown(hostsList);
+            };
+        }
+
+        function switchTab(tab) {
+            const logView = document.getElementById('logView');
+            const timelineView = document.getElementById('timelineView');
+            const tabLogs = document.getElementById('tabLogs');
+            const tabTimeline = document.getElementById('tabTimeline');
+
+            if (tab === 'logs') {
+                logView.style.display = 'block';
+                timelineView.style.display = 'none';
+                tabLogs.classList.add('active');
+                tabTimeline.classList.remove('active');
+            } else {
+                logView.style.display = 'none';
+                timelineView.style.display = 'block';
+                tabLogs.classList.remove('active');
+                tabTimeline.classList.add('active');
+            }
+        }
+
+        function renderTimeline(history) {
+            const container = document.getElementById('timelineContainer');
+            if (!history) return;
+            container.innerHTML = history.map(h => `
+                <div class="log-item">
+                    <div class="log-meta">
+                        <span>${h.timestamp}</span>
+                        <span style="color: ${h.status === 'FIXED' ? 'var(--primary)' : 'var(--accent)'}">${h.status}</span>
+                    </div>
+                    <div style="font-weight: 600; margin-bottom: 4px;">${h.host} | ${h.metric} Anomaly</div>
+                    <div style="color: var(--text-dim); margin-bottom: 8px;">Root Cause: ${h.root_cause}</div>
+                    <div class="log-action">Action: ${h.action}</div>
+                </div>
+            `).join('');
+        }
+
+        async function fetchState() {
+            const r = await fetch('/api/snapshot');
+            const data = await r.json();
+            document.getElementById('learned-count').innerText = data.learned_count || 0;
+            const hostsList = Object.values(data.hosts);
+            renderFleet(hostsList);
+            renderLogs(data.global_logs);
+            renderTimeline(data.incident_history);
+            updateInventoryList(data.inventory);
+        }
+
+        function renderFleet(telemetry) {
+            telemetry.forEach(h => {
+                if (!h.host) return; // Skip history-only entries
+                let card = hostCards.get(h.host);
+                if (!card) {
+                    card = document.createElement('div');
+                    card.className = 'server-card';
+                    fleetGrid.appendChild(card);
+                    hostCards.set(h.host, card);
+                }
+
+                const isCrit = h.cpu_pct > 90 || h.used_pct > 95;
+                const isWarn = h.cpu_pct > 75 || h.used_pct > 80;
+                card.className = `server-card ${isCrit ? 'alert-crit' : (isWarn ? 'alert-warn' : '')}`;
+
+                const cColor = h.cpu_pct > 90 ? 'var(--critical)' : (h.cpu_pct > 75 ? 'var(--warning)' : 'var(--healthy)');
+                const dColor = h.used_pct > 90 ? 'var(--critical)' : (h.used_pct > 75 ? 'var(--warning)' : 'var(--healthy)');
+
+                card.innerHTML = `
+                    <div class="card-header">
+                        <span class="host-name">${h.host}</span>
+                        <span class="proc-tag">${h.top_process || 'system'}</span>
+                    </div>
+                    <div class="metric-row">
+                        <div class="metric-info"><span>CPU Usage</span><span>${(h.cpu_pct || 0).toFixed(1)}%</span></div>
+                        <div class="progress-bg"><div class="progress-fill" style="width: ${h.cpu_pct}%; background: ${cColor}"></div></div>
+                    </div>
+                    <div class="metric-row">
+                        <div class="metric-info"><span>Disk ${h.path || ''}</span><span>${(h.used_pct || 0).toFixed(1)}%</span></div>
+                        <div class="progress-bg"><div class="progress-fill" style="width: ${h.used_pct}%; background: ${dColor}"></div></div>
+                    </div>
+                `;
+            });
+        }
+
+        function renderLogs(logs) {
+            logContainer.innerHTML = '';
+            logs.slice().reverse().forEach(log => {
+                const item = document.createElement('div');
+                item.className = 'log-item';
+                item.innerHTML = `
+                    <div class="log-meta"><span>${log.host}</span><span>${log.timestamp}</span></div>
+                    <div class="log-action">${log.message}</div>
+                `;
+                logContainer.appendChild(item);
+            });
+        }
+
+        function updateInventoryList(inventory) {
+            inventoryList.innerHTML = '';
+            inventory.forEach(h => {
+                const item = document.createElement('div');
+                item.className = 'inventory-item';
+                item.innerHTML = `
+                    <span>${h.host}</span>
+                    <span class="del-btn" onclick="removeServer('${h.host}')">Delete</span>
+                `;
+                inventoryList.appendChild(item);
+            });
+        }
+
+        function updateSimDropdown(telemetry) {
+            if (simHost.options.length === telemetry.length) return;
+            const current = simHost.value;
+            simHost.innerHTML = '';
+            telemetry.forEach(h => {
+                if (!h.host) return;
+                const opt = document.createElement('option');
+                opt.value = h.host;
+                opt.innerText = h.host;
+                simHost.appendChild(opt);
+            });
+            simHost.value = current;
+        }
+
+        // Actions
+        async function addServer() {
+            const host = document.getElementById('addHost').value;
+            const path = document.getElementById('addPath').value;
+            if (!host) return;
+            await fetch('/api/inventory', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({host, path, base: 20.0})
+            });
+            document.getElementById('addHost').value = '';
+            fetchState();
+        }
+
+        async function removeServer(host) {
+            await fetch(`/api/inventory/${host}`, { method: 'DELETE' });
+            hostCards.get(host)?.remove();
+            hostCards.delete(host);
+            fetchState();
+        }
+
+        async function injectAnomaly() {
+            const host = simHost.value;
+            const cpu = parseFloat(document.getElementById('simCpu').value);
+            const process = document.getElementById('simProc').value;
+            
+            // Get current control data
+            const res = await fetch('/api/simulation');
+            const control = await res.json();
+            
+            control[host] = { cpu, disk: control[host]?.disk || 20.0, process };
+            
+            await fetch('/api/simulation', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(control)
+            });
+            alert(`Injected anomaly into ${host}`);
+        }
+
+        async function resetSim() {
+            await fetch('/api/simulation', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({})
+            });
+            alert('Simulation reset to normal operation.');
+        }
+
+        document.getElementById('simCpu').oninput = (e) => {
+            document.getElementById('simCpuVal').innerText = e.target.value + '%';
+        };
+
+        connect();
+    </script>
+</body>
+</html>

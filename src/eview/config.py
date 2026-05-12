@@ -1,11 +1,19 @@
 import os
 from dotenv import load_dotenv
+from eview.logger_config import setup_logger
 
 load_dotenv()
+logger = setup_logger("Config")
 
+# AI Configuration
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "google") # "google" or "vertex"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT")
+GOOGLE_CLOUD_REGION = os.getenv("GOOGLE_CLOUD_REGION", "us-central1")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-1.5-flash")
 
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-pro")
+# Concurrency Model
+CONCURRENCY_MODEL = "DYNAMIC" # "FIXED" or "DYNAMIC"
 
 # InfluxDB Configuration
 INFLUX_URL = os.getenv("INFLUX_URL", "http://localhost:8086")
@@ -19,10 +27,17 @@ WHITELISTED_CLEANUP_PATHS = [
     os.path.normcase(os.path.abspath("/data")),
     os.path.normcase(os.path.abspath("/var")),
     os.path.normcase(os.path.abspath("/data2")),
-    os.path.join(os.getcwd(), 'test_logs', 'serverA'),
-    os.path.join(os.getcwd(), 'test_logs', 'serverB')
+    os.path.normcase(os.path.join(os.getcwd(), 'test_logs'))
 ]
+
+# Helper to check if a path is allowed
+def is_path_allowed(path: str) -> bool:
+    normalized_path = os.path.normcase(os.path.abspath(path))
+    for allowed in WHITELISTED_CLEANUP_PATHS:
+        if normalized_path.startswith(allowed):
+            return True
+    return False
 
 BLACKLIST = ["systemd", "sshd", "docker"]
 
-MINIMUM_CONFIDENCE_SCORE = 80.0
+MINIMUM_CONFIDENCE_SCORE = 80.0

@@ -9,3 +9,11 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+# Temporary and log files
+logs/
+scratch/
+test_logs/
+run_output.txt
+live_control.json
+*.zip

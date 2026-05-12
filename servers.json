@@ -1,0 +1,44 @@
+[
+    {
+        "host": "enrmzmue.example.com",
+        "device": "dm-0",
+        "fstype": "xfs",
+        "path": "/data",
+        "base": 87.0
+    },
+    {
+        "host": "bujlbaoi.example.com",
+        "device": "dm-1",
+        "fstype": "xfs",
+        "path": "/data2",
+        "base": 28.0
+    },
+    {
+        "host": "ntinfnwv.example.com",
+        "device": "sda5",
+        "fstype": "xfs",
+        "path": "/var",
+        "base": 18.0
+    },
+    {
+        "host": "pkwvcfzs.example.com",
+        "device": "dm-0",
+        "fstype": "xfs",
+        "path": "/data",
+        "base": 88.0
+    },
+    {
+        "host": "test-server.staging",
+        "path": "/data/var/log/app.log",
+        "base": 20,
+        "device": "dm-0",
+        "fstype": "xfs"
+    },
+    {
+        "host": "test-server.staging",
+        "path": "/data/data",
+        "base": 20,
+        "device": "dm-0",
+        "fstype": "xfs"
+    }
+]

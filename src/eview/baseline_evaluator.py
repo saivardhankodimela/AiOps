@@ -1,98 +1,118 @@
 import pandas as pd
 import numpy as np
+import json
+import os
+from eview.logger_config import setup_logger
+
+logger = setup_logger("Analytics-Engine")
+
+KNOWLEDGE_FILE = "knowledge_base.json"
 
 class AIOpsAnalyticsEngine:
     def __init__(self):
-        # Stores the last 60 data points per host for rolling evaluations
+        # host -> DataFrame of history
         self.history_buffer = pd.DataFrame()
+        self.max_window = 60 # ticks
         
+        # Behavioral Cache: (host, process_name) -> True
+        self.safe_processes = {} 
+        self.load_knowledge()
+
+    def load_knowledge(self):
+        if os.path.exists(KNOWLEDGE_FILE):
+            try:
+                with open(KNOWLEDGE_FILE, "r") as f:
+                    data = json.load(f)
+                    # Convert list of pairs back to dict with tuple keys
+                    self.safe_processes = {tuple(k.split(":")): True for k in data.keys()}
+                logger.info(f"Loaded {len(self.safe_processes)} learned behaviors.")
+            except Exception as e:
+                logger.error(f"Failed to load knowledge: {e}")
+
+    def save_knowledge(self):
+        try:
+            # Store as "host:process" keys for JSON compatibility
+            serializable = {f"{k[0]}:{k[1]}": True for k in self.safe_processes.keys()}
+            with open(KNOWLEDGE_FILE, "w") as f:
+                json.dump(serializable, f, indent=4)
+        except Exception as e:
+            logger.error(f"Failed to save knowledge: {e}")
+
+    def mark_process_safe(self, host: str, process_name: str):
+        """AI calls this to teach the system that a specific workload is normal."""
+        self.safe_processes[(host, process_name)] = True
+        self.save_knowledge()
+        logger.info(f"  [Learning] Host {host}: Process '{process_name}' marked as SAFE (Persisted).")
+
     def update_history(self, df_current: pd.DataFrame):
-        if self.history_buffer.empty:
-            self.history_buffer = df_current.copy()
-        else:
-            self.history_buffer = pd.concat([self.history_buffer, df_current])
-            
-        self.history_buffer['timestamp'] = pd.to_datetime(self.history_buffer['_time'])
-        
-        # Keep only the last 60 minutes. Assuming 1 point per minute or 15s. 
-        # For our simulator (which ticks every loop), we'll keep the last 60 ticks per host.
-        # This keeps the dataframe small and efficient.
-        self.history_buffer = self.history_buffer.groupby('host').tail(60).reset_index(drop=True)
+        if df_current.empty: return
+        self.history_buffer = pd.concat([self.history_buffer, df_current])
+        self.history_buffer = self.history_buffer.groupby('host').tail(self.max_window).reset_index(drop=True)
 
     def evaluate(self, df_current: pd.DataFrame) -> pd.DataFrame:
-        """
-        Evaluates current telemetry against predictive and dynamic thresholds.
-        Returns a DataFrame of detected anomalies.
-        """
-        if df_current.empty:
-            return pd.DataFrame()
-
+        if df_current.empty: return pd.DataFrame()
         self.update_history(df_current)
+
+        anomalies = []
         
-        anomalies_list = []
+        # Calculate individual stats
+        stats = self.history_buffer.groupby('host').agg({
+            'cpu_pct': ['mean', 'std'],
+            'used_pct': ['mean', 'std']
+        })
+        stats.columns = ['_'.join(col).strip() for col in stats.columns.values]
+        df_eval = df_current.set_index('host').join(stats)
         
-        # We group by host to evaluate each individually
-        for host, group in df_current.groupby('host'):
-            current_row = group.iloc[0]
-            host_history = self.history_buffer[self.history_buffer['host'] == host]
+        for host, row in df_eval.iterrows():
+            # --- BEHAVIORAL CPU CHECK ---
+            cpu_val = row['cpu_pct']
+            top_proc = row.get('top_process', 'unknown')
             
-            if len(host_history) < 2:
-                continue # Not enough data for trending
+            # 1. CHECK SAFE-LIST (The Learning Fix)
+            if self.safe_processes.get((host, top_proc)):
+                # If AI already said this process is safe, we ignore it even if CPU is 100%
+                continue
+
+            # 2. SLOPE ANALYSIS (Cliff vs Square)
+            host_hist = self.history_buffer[self.history_buffer['host'] == host]
+            if len(host_hist) >= 10:
+                y = host_hist['cpu_pct'].values
+                x = np.arange(len(y))
+                slope = np.polyfit(x, y, 1)[0]
                 
-            # --- 1. PREDICTIVE DISK EVALUATION (Time-To-Full) ---
-            # We use indices as "time" for the linear regression
-            if 'used_pct' in host_history.columns and 'used_pct' in current_row:
-                y = host_history['used_pct'].dropna().values
-                if len(y) > 1:
-                    x = np.arange(len(y))
-                    slope, intercept = np.polyfit(x, y, 1)
-                    
-                    # TTF = (100 - current) / slope (per tick)
-                    ttf_ticks = float('inf')
-                    if slope > 0:
-                        ttf_ticks = (100.0 - current_row['used_pct']) / slope
-                        
-                    # If disk will fill in next 240 ticks (e.g. 4 hours if 1 tick = 1 min), OR disk > 95%
-                    if (ttf_ticks < 240 and slope > 0) or current_row['used_pct'] > 95.0:
-                        reason = "Predictive Hard Limit: Disk rapidly filling" if ttf_ticks < 240 else "Critical Hard Limit Reached"
-                        anomalies_list.append({
-                            "host": host,
-                            "path": current_row.get('path', 'N/A'),
-                            "metric": "disk",
-                            "value": current_row['used_pct'],
-                            "anomaly_reason": reason,
-                            "ttf": ttf_ticks,
-                            "severity": "CRITICAL"
-                        })
+                # Logic:
+                # If slope is near 0, it's a "Square Wave" (Steady Cron/User load).
+                # If slope is POSITIVE and high, it's a "Cliff" (Likely a Bug/Leak).
+                is_rising_cliff = slope > 0.5 # Gaining 0.5% CPU every 5 seconds
                 
-            # --- 2. DYNAMIC CPU EVALUATION (Rolling Median) ---
-            if 'cpu_pct' in host_history.columns and 'cpu_pct' in current_row:
-                # Instead of 14 days, we check if it spiked heavily relative to recent history
-                recent_median_cpu = host_history['cpu_pct'].dropna().median()
-                current_cpu = current_row['cpu_pct']
+                z_cpu = (cpu_val - row['cpu_pct_mean']) / (row['cpu_pct_std'] if row['cpu_pct_std'] > 0 else 1.0)
                 
-                if pd.notna(current_cpu) and current_cpu > 90.0 and (current_cpu - recent_median_cpu) > 30.0:
-                    anomalies_list.append({
+                # We only alert if it's a rising cliff OR a catastrophic limit break (>95%)
+                if (z_cpu > 3.0 and is_rising_cliff) or cpu_val > 95.0:
+                    anomalies.append({
                         "host": host,
-                        "path": "N/A",
                         "metric": "cpu",
-                        "value": current_cpu,
-                        "anomaly_reason": "Dynamic Spike: CPU severely elevated vs recent median",
-                        "recent_median": recent_median_cpu,
+                        "value": cpu_val,
+                        "top_process": top_proc,
+                        "reason": f"Rising CPU Cliff: {cpu_val:.1f}% (Slope: {slope:.2f})",
                         "severity": "HIGH"
                     })
-                
-            # --- 3. PROCESS EVALUATION ---
-            current_instances = current_row.get('instance_count', 1)
-            if current_instances > 1:
-                anomalies_list.append({
-                    "host": host,
-                    "path": "N/A",
-                    "metric": "process",
-                    "value": current_instances,
-                    "anomaly_reason": "Process Anomaly: Multiple instances detected (Possible Auto-Scaling or Rogue Process)",
-                    "expected_instances": 1,
-                    "severity": "MEDIUM"
-                })
 
-        return pd.DataFrame(anomalies_list)
+            # --- DISK TRENDING ---
+            # (Same logic as before, but keeping it for completeness)
+            if len(host_hist) >= 5:
+                dy = host_hist['used_pct'].values
+                dx = np.arange(len(dy))
+                d_slope = np.polyfit(dx, dy, 1)[0]
+                ttf = (100.0 - row['used_pct']) / d_slope if d_slope > 0 else float('inf')
+                
+                if (ttf < 240 and d_slope > 0) or row['used_pct'] > 98.0:
+                    anomalies.append({
+                        "host": host,
+                        "metric": "disk",
+                        "value": row['used_pct'],
+                        "reason": f"Disk Exhaustion Prediction (TTF: {ttf:.1f} ticks)",
+                        "severity": "CRITICAL"
+                    })
+
+        return pd.DataFrame(anomalies)

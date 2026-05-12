@@ -17,6 +17,7 @@ async def compress_to_gcs(host: str, path: str) -> str:
         return f"[WARNING] No log files found to compress for {host}."
 
     gz_file = os.path.join(host_log_dir, "archived_logs.zip")
+    os.makedirs(host_log_dir, exist_ok=True)
     
     try:
         with zipfile.ZipFile(gz_file, 'w', zipfile.ZIP_DEFLATED) as zipf:
@@ -30,8 +31,8 @@ async def compress_to_gcs(host: str, path: str) -> str:
     except Exception as e:
         return f"[ERROR] Compression failed: {e}"
     
-    # Simulate upload to GCS
-    success = upload_to_gcs(gz_file)
+    # Simulate upload to GCS (NOW ASYNC)
+    success = await upload_to_gcs(gz_file)
     
     if success:
         if host in simulator.state:
